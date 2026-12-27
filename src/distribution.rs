@@ -1,6 +1,8 @@
 //! A CPAN distribution unpacked in a local filesystem directory.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,7 +24,7 @@ pub enum BuildTool {
     /// `Module::Build`, "MB": the configure step is `perl Build.PL`. Whatever
     /// implementation the distribution's `configure` prerequisites call for is
     /// used as-is (it need not be `Module::Build` itself); classic
-    /// `Module::Build` is only assumed when the metadata names none.
+    /// `Module::Build` is only assumed when there is no metadata.
     ModuleBuild,
 }
 
@@ -62,23 +64,12 @@ impl BuildTool {
         }
     }
 
-    /// The module assumed to provide this tool when the distribution's metadata
-    /// does not name one.
+    /// The module assumed to provide this tool when the distribution has no
+    /// metadata.
     fn fallback_module(self) -> &'static str {
         match self {
             BuildTool::Eumm => "ExtUtils::MakeMaker",
             BuildTool::ModuleBuild => "Module::Build",
-        }
-    }
-
-    /// Whether `module` is (an implementation of) this build tool, for the
-    /// purpose of deciding whether the [`fallback_module`](Self::fallback_module)
-    /// still needs to be added to the configure prerequisites.
-    fn is_provided_by(self, module: &str) -> bool {
-        match self {
-            BuildTool::Eumm => module == "ExtUtils::MakeMaker",
-            // Any `Module::Build`-family module is treated as an MB provider.
-            BuildTool::ModuleBuild => module.starts_with("Module::Build"),
         }
     }
 }
@@ -201,7 +192,9 @@ pub struct Distribution {
 
     /// Metadata parsed from the distribution's `META.json`, or from `META.yml`
     /// when there is no `META.json`. Read when the [`Distribution`] is created.
-    pub distribution_meta: Meta,
+    /// `None` if there is neither, as in old distributions and in many source
+    /// repositories.
+    pub distribution_meta: Option<Meta>,
 
     /// Metadata parsed from the distribution's `MYMETA.json`, or from
     /// `MYMETA.yml` when there is no `MYMETA.json`. `MYMETA` files are written
@@ -231,8 +224,8 @@ impl Distribution {
     /// and `Makefile.PL`.
     ///
     /// `META.json` is read and parsed immediately; if it does not exist,
-    /// `META.yml` is used instead. An error is returned if neither metadata file
-    /// is present (or the one found cannot be parsed), or if the distribution
+    /// `META.yml` is used instead. Having neither is fine, but an error is
+    /// returned if the one found cannot be read or parsed, or if the distribution
     /// has neither `Build.PL` nor `Makefile.PL`.
     pub fn new<P: AsRef<Path>>(path: P, perl: Perl) -> Result<Self> {
         Self::with_preference(path, perl, BuildTool::default())
@@ -247,8 +240,7 @@ impl Distribution {
     /// [`Distribution::new`].
     pub fn with_preference<P: AsRef<Path>>(path: P, perl: Perl, prefer: BuildTool) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
-        let distribution_meta = read_meta(&root, &["META.json", "META.yml"])?
-            .ok_or_else(|| anyhow!("no META.json or META.yml in {}", root.display()))?;
+        let distribution_meta = read_meta(&root, &["META.json", "META.yml"])?;
 
         let has_build_pl = root.join("Build.PL").is_file();
         let has_makefile_pl = root.join("Makefile.PL").is_file();
@@ -286,10 +278,12 @@ impl Distribution {
     /// The prerequisites that must be installed **before** the configure step
     /// can run.
     ///
-    /// This is the distribution's `configure`-phase `requires` (from
-    /// [`distribution_meta`](Self::distribution_meta)), plus the build tool
-    /// itself ([`ExtUtils::MakeMaker`] or [`Module::Build`]) when the metadata
-    /// does not already call for it. `perl` is dropped — it is a
+    /// This is the distribution's `configure`-phase `requires`, from
+    /// [`distribution_meta`](Self::distribution_meta). That is trusted, even if it
+    /// has none: a script does not say which module it uses, and `Build.PL` need
+    /// not use [`Module::Build`]. Only when there is no metadata is it assumed to
+    /// be any version of [`ExtUtils::MakeMaker`] for `Makefile.PL`, or of
+    /// [`Module::Build`] for `Build.PL`. `perl` is dropped — it is a
     /// minimum-version marker, not an installable module.
     ///
     /// Installing the returned dependencies is the caller's responsibility; this
@@ -298,27 +292,26 @@ impl Distribution {
     /// [`ExtUtils::MakeMaker`]: https://metacpan.org/pod/ExtUtils::MakeMaker
     /// [`Module::Build`]: https://metacpan.org/pod/Module::Build
     pub fn execute_pre_configure(&self) -> Vec<Dependency> {
-        let mut deps: BTreeMap<String, String> = self
-            .distribution_meta
-            .prereqs
-            .configure
-            .requires
-            .iter()
-            .filter(|(module, _)| module.as_str() != "perl")
-            .map(|(module, version)| (module.clone(), version.clone()))
-            .collect();
+        let Some(meta) = &self.distribution_meta else {
+            return vec![Dependency {
+                module: self.build_tool.fallback_module().to_string(),
+                version: "0".to_string(),
+            }];
+        };
+        let mut deps = deps_from_map(&meta.prereqs.configure.requires);
+        deps.retain(|dep| dep.module != "perl");
+        deps
+    }
 
-        if !deps
-            .keys()
-            .any(|module| self.build_tool.is_provided_by(module))
-        {
-            deps.entry(self.build_tool.fallback_module().to_string())
-                .or_insert_with(|| "0".to_string());
-        }
-
-        deps.into_iter()
-            .map(|(module, version)| Dependency { module, version })
-            .collect()
+    /// The prerequisites known so far: from
+    /// [`distribution_mymeta`](Self::distribution_mymeta) if that was read, or else
+    /// from [`distribution_meta`](Self::distribution_meta), or else none.
+    pub fn dependencies(&self) -> Dependencies {
+        self.distribution_mymeta
+            .as_ref()
+            .or(self.distribution_meta.as_ref())
+            .map(Dependencies::from_meta)
+            .unwrap_or_default()
     }
 
     /// Run the configure step: `perl Build.PL` for [`BuildTool::ModuleBuild`], or
@@ -335,7 +328,8 @@ impl Distribution {
     /// prerequisites resolved for the current environment. If one is present
     /// afterwards it is parsed into [`distribution_mymeta`](Self::distribution_mymeta)
     /// and the returned [`Dependencies`] come from it; otherwise they come from
-    /// [`distribution_meta`](Self::distribution_meta).
+    /// [`distribution_meta`](Self::distribution_meta), and are empty if there is
+    /// none of that either.
     ///
     /// When [`pure_perl`](Self::pure_perl) is set the build tool's
     /// [`pure_perl_arg`](BuildTool::pure_perl_arg) is appended to the script's
@@ -352,17 +346,10 @@ impl Distribution {
         }
         let result = self.perl.execute_perl(args)?;
 
-        if let Some(mymeta) = read_meta(&self.root, &["MYMETA.json", "MYMETA.yml"])? {
-            self.distribution_mymeta = Some(mymeta);
-        }
+        // Also if there is none, so as not to keep that of an earlier run.
+        self.distribution_mymeta = read_meta(&self.root, &["MYMETA.json", "MYMETA.yml"])?;
 
-        let dependencies = Dependencies::from_meta(
-            self.distribution_mymeta
-                .as_ref()
-                .unwrap_or(&self.distribution_meta),
-        );
-
-        Ok((result, dependencies))
+        Ok((result, self.dependencies()))
     }
 
     /// Read `MYMETA.json` (or `MYMETA.yml` when there is no `MYMETA.json`) from
@@ -467,16 +454,25 @@ impl Distribution {
     }
 }
 
-/// Return the first of `candidates` that exists as a file in `root`, parsed as
-/// CPAN distribution metadata. `Ok(None)` if none of them exist.
+/// Return the first of `candidates` that exists in `root`, parsed as CPAN
+/// metadata, or `None` when none of them exist. One that exists but cannot be read
+/// or parsed is an error, and not the same as none.
 fn read_meta(root: &Path, candidates: &[&str]) -> Result<Option<Meta>> {
     for name in candidates {
         let path = root.join(name);
-        if path.is_file() {
-            let meta = cpan_distribution_meta::from_path(&path)
-                .with_context(|| format!("failed to parse {}", path.display()))?;
-            return Ok(Some(meta));
+        // Not following a link, since a broken one is not the same as nothing.
+        let found = match fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            found => found.and_then(|_| fs::metadata(&path)),
+        };
+        let found = found.with_context(|| format!("failed to read {}", path.display()))?;
+        // Reading a pipe, for one, may never end.
+        if !found.is_file() {
+            bail!("{} is not a file", path.display());
         }
+        let meta = cpan_distribution_meta::from_path(&path)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        return Ok(Some(meta));
     }
     Ok(None)
 }
@@ -484,7 +480,6 @@ fn read_meta(root: &Path, candidates: &[&str]) -> Result<Option<Meta>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use std::process::Command;
 
     use tempfile::TempDir;
@@ -567,8 +562,8 @@ mod tests {
     fn reads_meta_json_immediately() {
         let dir = dist_with(&[("META.json", META_JSON), ("Build.PL", "1;\n")]);
         let dist = Distribution::new(dir.path(), test_perl()).unwrap();
-        assert_eq!(dist.distribution_meta.name, "Foo-Bar");
-        assert_eq!(dist.distribution_meta.version, "1.23");
+        assert_eq!(dist.distribution_meta.as_ref().unwrap().name, "Foo-Bar");
+        assert_eq!(dist.distribution_meta.as_ref().unwrap().version, "1.23");
         assert!(dist.distribution_mymeta.is_none());
     }
 
@@ -590,7 +585,7 @@ mod tests {
         ]);
         let dist = Distribution::new(dir.path(), test_perl()).unwrap();
         assert_eq!(
-            dist.distribution_meta.spec_version,
+            dist.distribution_meta.as_ref().unwrap().spec_version,
             cpan_distribution_meta::SpecVersion::V2
         );
     }
@@ -599,24 +594,118 @@ mod tests {
     fn falls_back_to_meta_yml() {
         let dir = dist_with(&[("META.yml", META_YML), ("Makefile.PL", "1;\n")]);
         let dist = Distribution::new(dir.path(), test_perl()).unwrap();
-        assert_eq!(dist.distribution_meta.name, "Foo-Bar");
+        assert_eq!(dist.distribution_meta.as_ref().unwrap().name, "Foo-Bar");
         assert_eq!(
-            dist.distribution_meta.spec_version,
+            dist.distribution_meta.as_ref().unwrap().spec_version,
             cpan_distribution_meta::SpecVersion::V1_4
         );
     }
 
     #[test]
-    fn errors_when_no_meta_present() {
-        let dir = dist_with(&[("Build.PL", "1;\n")]);
+    fn metadata_is_optional() {
+        for (script, module) in [
+            ("Build.PL", "Module::Build"),
+            ("Makefile.PL", "ExtUtils::MakeMaker"),
+        ] {
+            let dir = dist_with(&[(script, "1;\n")]);
+            let dist = Distribution::new(dir.path(), test_perl()).unwrap();
+            assert!(dist.distribution_meta.is_none());
+            assert_eq!(dist.build_tool.configure_script(), script);
+            assert_eq!(dist.execute_pre_configure(), [dep(module, "0")]);
+            assert_eq!(dist.dependencies(), Dependencies::default());
+        }
+    }
+
+    #[test]
+    fn preference_applies_without_metadata() {
+        let dir = dist_with(&[("Build.PL", "1;\n"), ("Makefile.PL", "1;\n")]);
+        for (tool, module) in [
+            (BuildTool::ModuleBuild, "Module::Build"),
+            (BuildTool::Eumm, "ExtUtils::MakeMaker"),
+        ] {
+            let dist = Distribution::with_preference(dir.path(), test_perl(), tool).unwrap();
+            assert_eq!(dist.build_tool, tool);
+            assert_eq!(dist.execute_pre_configure(), [dep(module, "0")]);
+        }
+    }
+
+    #[test]
+    fn bad_metadata_is_not_the_same_as_none() {
+        for name in ["META.json", "META.yml"] {
+            let dir = dist_with(&[(name, "{ \"name\": "), ("Build.PL", "1;\n")]);
+            let err = Distribution::new(dir.path(), test_perl()).unwrap_err();
+            assert!(err.to_string().contains(name), "{err:#}");
+
+            // Something that cannot be read as a file.
+            let dir = dist_with(&[("Build.PL", "1;\n")]);
+            fs::create_dir(dir.path().join(name)).unwrap();
+            let err = Distribution::new(dir.path(), test_perl()).unwrap_err();
+            assert!(err.to_string().contains(name), "{err:#}");
+        }
+        // It is not passed over for the other one either.
+        let dir = dist_with(&[
+            ("META.json", "not json"),
+            ("META.yml", "name: Foo\nversion: 1\n"),
+            ("Build.PL", "1;\n"),
+        ]);
         let err = Distribution::new(dir.path(), test_perl()).unwrap_err();
-        assert!(err.to_string().contains("no META.json or META.yml"));
+        assert!(err.to_string().contains("META.json"), "{err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_is_not_the_same_as_no_metadata() {
+        let dir = dist_with(&[("Build.PL", "1;\n")]);
+        std::os::unix::fs::symlink("nowhere", dir.path().join("META.json")).unwrap();
+        assert!(Distribution::new(dir.path(), test_perl()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_metadata_is_followed() {
+        let dir = dist_with(&[("Build.PL", "1;\n"), ("real", META_JSON)]);
+        std::os::unix::fs::symlink("real", dir.path().join("META.json")).unwrap();
+        let dist = Distribution::new(dir.path(), test_perl()).unwrap();
+        assert_eq!(dist.distribution_meta.unwrap().name, "Foo-Bar");
+    }
+
+    /// Reading a pipe that nothing writes to would never end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_read_as_metadata() {
+        let dir = dist_with(&[("Build.PL", "1;\n")]);
+        let pipe = dir.path().join("pipe");
+        let made = Command::new("mkfifo").arg(&pipe).status();
+        if !made.is_ok_and(|status| status.success()) {
+            eprintln!("skipping: no `mkfifo`");
+            return;
+        }
+        let linked = dist_with(&[("Build.PL", "1;\n")]);
+        std::os::unix::fs::symlink(&pipe, linked.path().join("META.json")).unwrap();
+        fs::rename(&pipe, dir.path().join("META.yml")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("META.yml"), &pipe).unwrap();
+
+        for (dir, name) in [(&dir, "META.yml"), (&linked, "META.json")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let root = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = tx.send(Distribution::new(root, test_perl()).map(drop));
+            });
+            let opened = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("it should not wait for the pipe");
+            let err = opened.unwrap_err().to_string();
+            assert!(err.contains(name) && err.contains("not a file"), "{err}");
+        }
     }
 
     #[test]
     fn errors_when_no_configure_script() {
         let dir = dist_with(&[("META.json", META_JSON)]);
         let err = Distribution::new(dir.path(), test_perl()).unwrap_err();
+        assert!(err.to_string().contains("no Build.PL or Makefile.PL"));
+
+        let err = Distribution::new(dist_with(&[]).path(), test_perl()).unwrap_err();
         assert!(err.to_string().contains("no Build.PL or Makefile.PL"));
     }
 
@@ -655,56 +744,32 @@ mod tests {
     }
 
     #[test]
-    fn pre_configure_lists_configure_requires_without_perl_and_adds_tool() {
+    fn pre_configure_lists_only_configure_requires_without_perl() {
         let meta = meta_with_configure(r#""File::Which": "1.09", "perl": "5.010""#);
-        let dir = dist_with(&[("META.json", &meta), ("Build.PL", "1;\n")]);
-        let dist = Distribution::new(dir.path(), test_perl()).unwrap();
-
-        let deps = dist.execute_pre_configure();
-        assert_eq!(
-            deps,
-            vec![
-                Dependency {
-                    module: "File::Which".into(),
-                    version: "1.09".into()
-                },
-                Dependency {
-                    module: "Module::Build".into(),
-                    version: "0".into()
-                },
-            ]
-        );
+        for script in ["Build.PL", "Makefile.PL"] {
+            let dir = dist_with(&[("META.json", &meta), (script, "1;\n")]);
+            let dist = Distribution::new(dir.path(), test_perl()).unwrap();
+            assert_eq!(dist.execute_pre_configure(), [dep("File::Which", "1.09")]);
+        }
     }
 
     #[test]
-    fn pre_configure_keeps_named_mb_implementation() {
-        let meta = meta_with_configure(r#""Module::Build::Tiny": "0.034""#);
-        let dir = dist_with(&[("META.json", &meta), ("Build.PL", "1;\n")]);
-        let dist = Distribution::new(dir.path(), test_perl()).unwrap();
-
-        let deps = dist.execute_pre_configure();
-        assert_eq!(
-            deps,
-            vec![Dependency {
-                module: "Module::Build::Tiny".into(),
-                version: "0.034".into()
-            }]
-        );
+    fn pre_configure_keeps_the_named_implementation() {
+        for module in ["Module::Build::Tiny", "Acme::Builder"] {
+            let meta = meta_with_configure(&format!(r#""{module}": "0.034""#));
+            let dir = dist_with(&[("META.json", &meta), ("Build.PL", "1;\n")]);
+            let dist = Distribution::new(dir.path(), test_perl()).unwrap();
+            assert_eq!(dist.execute_pre_configure(), [dep(module, "0.034")]);
+        }
     }
 
     #[test]
-    fn pre_configure_adds_eumm_for_makefile_pl() {
-        let dir = dist_with(&[("META.json", META_JSON), ("Makefile.PL", "1;\n")]);
-        let dist = Distribution::new(dir.path(), test_perl()).unwrap();
-
-        let deps = dist.execute_pre_configure();
-        assert_eq!(
-            deps,
-            vec![Dependency {
-                module: "ExtUtils::MakeMaker".into(),
-                version: "0".into()
-            }]
-        );
+    fn pre_configure_adds_nothing_to_metadata_without_prerequisites() {
+        for script in ["Build.PL", "Makefile.PL"] {
+            let dir = dist_with(&[("META.json", META_JSON), (script, "1;\n")]);
+            let dist = Distribution::new(dir.path(), test_perl()).unwrap();
+            assert_eq!(dist.execute_pre_configure(), []);
+        }
     }
 
     #[test]
@@ -712,7 +777,7 @@ mod tests {
         let dir = dist_with(&[("META.json", META_MULTI_PHASE), ("Makefile.PL", "1;\n")]);
         let dist = Distribution::new(dir.path(), test_perl()).unwrap();
 
-        let deps = Dependencies::from_meta(&dist.distribution_meta);
+        let deps = dist.dependencies();
         // Sorted by module name; `perl` is kept (this is the full picture).
         assert_eq!(
             deps.runtime.requires,
@@ -763,6 +828,60 @@ mod tests {
         assert!(result.is_success);
         assert!(dist.distribution_mymeta.is_none());
         assert_eq!(deps.test.requires, vec![dep("Test::More", "0.88")]);
+    }
+
+    #[test]
+    fn execute_configure_without_metadata_uses_mymeta_if_there_is_one() {
+        if !perl_available() {
+            eprintln!("skipping: no `perl` on PATH");
+            return;
+        }
+        let build_pl = "open my $fh, '>', 'MYMETA.json' or die $!;\n\
+             print {$fh} '{\"name\":\"Foo-Bar\",\"version\":\"1.23\",\"meta-spec\":{\"version\":2},\
+             \"prereqs\":{\"runtime\":{\"requires\":{\"Moo\":\"2.0\"}}}}';\n\
+             close $fh;\n";
+        let dir = dist_with(&[("Build.PL", build_pl)]);
+        let mut dist = Distribution::new(dir.path(), test_perl()).unwrap();
+        let (result, deps) = dist.execute_configure().unwrap();
+        assert!(result.is_success);
+        assert_eq!(deps.runtime.requires, [dep("Moo", "2.0")]);
+        assert_eq!(dist.dependencies(), deps);
+
+        let dir = dist_with(&[("Build.PL", "1;\n")]);
+        let mut dist = Distribution::new(dir.path(), test_perl()).unwrap();
+        let (result, deps) = dist.execute_configure().unwrap();
+        assert!(result.is_success);
+        assert_eq!(deps, Dependencies::default());
+    }
+
+    #[test]
+    fn execute_configure_again_forgets_the_last_mymeta() {
+        if !perl_available() {
+            eprintln!("skipping: no `perl` on PATH");
+            return;
+        }
+        // Leaves a MYMETA.json only every other time.
+        let script = "if (-e 'MYMETA.json') { unlink 'MYMETA.json' or die $!; exit }\n\
+             open my $fh, '>', 'MYMETA.json' or die $!;\n\
+             print {$fh} '{\"name\":\"Foo-Bar\",\"version\":\"1.23\",\"meta-spec\":{\"version\":2},\
+             \"prereqs\":{\"test\":{\"requires\":{\"Moo\":\"2.0\"}}}}';\n\
+             close $fh;\n";
+        let with_meta = dist_with(&[("META.json", META_MULTI_PHASE), ("Makefile.PL", script)]);
+        let without = dist_with(&[("Makefile.PL", script)]);
+        for (dir, after) in [
+            (with_meta, vec![dep("Test::More", "0.88")]),
+            (without, Vec::new()),
+        ] {
+            let mut dist = Distribution::new(dir.path(), test_perl()).unwrap();
+            let (_, deps) = dist.execute_configure().unwrap();
+            assert_eq!(deps.test.requires, [dep("Moo", "2.0")]);
+
+            let (result, deps) = dist.execute_configure().unwrap();
+            assert!(result.is_success);
+            assert!(dist.distribution_mymeta.is_none());
+            assert_eq!(deps.test.requires, after);
+            assert_eq!(dist.dependencies(), deps);
+        }
     }
 
     #[test]

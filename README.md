@@ -23,14 +23,16 @@ steps through a [`Perl`] wrapper.
 | Distclean | `execute_distclean` | `make distclean` | `perl Build distclean` |
 
 `execute_pre_configure` returns the `configure`-phase requirements from the
-metadata (minus `perl`), plus the build tool itself when the metadata does not
-already call for it. Installing those is the caller's responsibility.
+metadata (minus `perl`), and nothing else: a `Build.PL` need not use
+`Module::Build`. A distribution need not have metadata, though. Then this is any
+version of `Module::Build` or `ExtUtils::MakeMaker`, depending on the script.
+Installing those is the caller's responsibility.
 
 `execute_configure` returns an `ExecuteResult` together with the distribution's
 `Dependencies` grouped by phase (`configure`, `build`, `test`, `runtime`,
 `develop`) and relationship (`requires`, `recommends`, `suggests`, `conflicts`).
 When the configure step writes a `MYMETA.*` file, the dependencies come from it;
-otherwise they come from `META.*`.
+otherwise they come from `META.*`, and without that there are none.
 
 A non-zero exit from any step is reported in the returned `ExecuteResult`, not
 as an `Err`. An `Err` means `perl` could not be spawned, an expected file was
