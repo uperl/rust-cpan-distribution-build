@@ -346,9 +346,8 @@ impl Distribution {
         }
         let result = self.perl.execute_perl(args)?;
 
-        if let Some(mymeta) = read_meta(&self.root, &["MYMETA.json", "MYMETA.yml"])? {
-            self.distribution_mymeta = Some(mymeta);
-        }
+        // Also if there is none, so as not to keep that of an earlier run.
+        self.distribution_mymeta = read_meta(&self.root, &["MYMETA.json", "MYMETA.yml"])?;
 
         Ok((result, self.dependencies()))
     }
@@ -853,6 +852,36 @@ mod tests {
         let (result, deps) = dist.execute_configure().unwrap();
         assert!(result.is_success);
         assert_eq!(deps, Dependencies::default());
+    }
+
+    #[test]
+    fn execute_configure_again_forgets_the_last_mymeta() {
+        if !perl_available() {
+            eprintln!("skipping: no `perl` on PATH");
+            return;
+        }
+        // Leaves a MYMETA.json only every other time.
+        let script = "if (-e 'MYMETA.json') { unlink 'MYMETA.json' or die $!; exit }\n\
+             open my $fh, '>', 'MYMETA.json' or die $!;\n\
+             print {$fh} '{\"name\":\"Foo-Bar\",\"version\":\"1.23\",\"meta-spec\":{\"version\":2},\
+             \"prereqs\":{\"test\":{\"requires\":{\"Moo\":\"2.0\"}}}}';\n\
+             close $fh;\n";
+        let with_meta = dist_with(&[("META.json", META_MULTI_PHASE), ("Makefile.PL", script)]);
+        let without = dist_with(&[("Makefile.PL", script)]);
+        for (dir, after) in [
+            (with_meta, vec![dep("Test::More", "0.88")]),
+            (without, Vec::new()),
+        ] {
+            let mut dist = Distribution::new(dir.path(), test_perl()).unwrap();
+            let (_, deps) = dist.execute_configure().unwrap();
+            assert_eq!(deps.test.requires, [dep("Moo", "2.0")]);
+
+            let (result, deps) = dist.execute_configure().unwrap();
+            assert!(result.is_success);
+            assert!(dist.distribution_mymeta.is_none());
+            assert_eq!(deps.test.requires, after);
+            assert_eq!(dist.dependencies(), deps);
+        }
     }
 
     #[test]
