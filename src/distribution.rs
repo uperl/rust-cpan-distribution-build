@@ -461,12 +461,15 @@ impl Distribution {
 fn read_meta(root: &Path, candidates: &[&str]) -> Result<Option<Meta>> {
     for name in candidates {
         let path = root.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {}
+        // Not following a link, since a broken one is not the same as nothing.
+        let found = match fs::symlink_metadata(&path) {
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to read {}", path.display()));
-            }
+            found => found.and_then(|_| fs::metadata(&path)),
+        };
+        let found = found.with_context(|| format!("failed to read {}", path.display()))?;
+        // Reading a pipe, for one, may never end.
+        if !found.is_file() {
+            bail!("{} is not a file", path.display());
         }
         let meta = cpan_distribution_meta::from_path(&path)
             .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -656,6 +659,45 @@ mod tests {
         let dir = dist_with(&[("Build.PL", "1;\n")]);
         std::os::unix::fs::symlink("nowhere", dir.path().join("META.json")).unwrap();
         assert!(Distribution::new(dir.path(), test_perl()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_metadata_is_followed() {
+        let dir = dist_with(&[("Build.PL", "1;\n"), ("real", META_JSON)]);
+        std::os::unix::fs::symlink("real", dir.path().join("META.json")).unwrap();
+        let dist = Distribution::new(dir.path(), test_perl()).unwrap();
+        assert_eq!(dist.distribution_meta.unwrap().name, "Foo-Bar");
+    }
+
+    /// Reading a pipe that nothing writes to would never end.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_read_as_metadata() {
+        let dir = dist_with(&[("Build.PL", "1;\n")]);
+        let pipe = dir.path().join("pipe");
+        let made = Command::new("mkfifo").arg(&pipe).status();
+        if !made.is_ok_and(|status| status.success()) {
+            eprintln!("skipping: no `mkfifo`");
+            return;
+        }
+        let linked = dist_with(&[("Build.PL", "1;\n")]);
+        std::os::unix::fs::symlink(&pipe, linked.path().join("META.json")).unwrap();
+        fs::rename(&pipe, dir.path().join("META.yml")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("META.yml"), &pipe).unwrap();
+
+        for (dir, name) in [(&dir, "META.yml"), (&linked, "META.json")] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let root = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let _ = tx.send(Distribution::new(root, test_perl()).map(drop));
+            });
+            let opened = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("it should not wait for the pipe");
+            let err = opened.unwrap_err().to_string();
+            assert!(err.contains(name) && err.contains("not a file"), "{err}");
+        }
     }
 
     #[test]
